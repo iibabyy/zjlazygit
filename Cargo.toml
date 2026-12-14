@@ -1,0 +1,13 @@
+[package]
+name = "zjlazygit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Toggle per-cwd floating lazygit panes in Zellij"
+
+[dependencies]
+zellij-tile = { path = "../zellij/zellij-tile" }
+
+[profile.release]
+opt-level = "s"
+lto = true
