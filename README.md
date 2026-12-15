@@ -6,9 +6,16 @@ Toggle a floating `lazygit` pane in Zellij for the current directory.
   `pwd` reuses the same `lazygit` pane, different directories get their own.
 - The pane is moved to the current tab if it lives on another one.
 - The pane is closed automatically when you quit `lazygit`.
-- Other floating panes are left alone: they are not shown when `lazygit` opens, and they
-  are not shown or hidden when you toggle `lazygit` off (they are quietly hidden while
-  `lazygit` is open if they were hidden before, and put back afterwards).
+
+**Alt+G** controls lazygit and **Alt+F** controls regular floating panes.
+Each shortcut shows a hidden group, focuses a visible group that is behind the
+other one, or hides the focused group. Both can stay open. Alt+F creates a
+floating shell if no regular float exists. Alt+G brings an already visible
+lazygit forward even if the foreground shell is in a different directory.
+
+Use the local build below for independent shortcuts until a release includes
+the `toggle_regular` message. Zellij's native `ToggleFloatingPanes` still
+affects the entire layer.
 
 ## Install
 
@@ -59,6 +66,10 @@ load_plugins {
 
 keybinds {
     shared_except "entersearch" "renametab" "renamepane" {
+        bind "Alt f" {
+            SwitchToMode "locked"
+            MessagePlugin "zjlazygit" { name "toggle_regular"; }
+        }
         bind "Alt g" {
             SwitchToMode "locked"
             MessagePlugin "zjlazygit" { name "toggle"; }

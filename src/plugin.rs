@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use zellij_tile::prelude::*;
 
 use crate::tracker::{
-    pane_title_for_cwd, PaneLocation, RawPaneId, SavedGeometry, StashedPane, ToggleAction,
-    Tracker,
+    pane_title_for_cwd, PaneLocation, RawPaneId, RegularAction, SavedGeometry, StashedPane,
+    ToggleAction, Tracker,
 };
 
 const DEFAULT_COMMAND: &str = "lazygit";
@@ -14,6 +14,7 @@ const DEFAULT_HEIGHT: &str = "90%";
 
 pub struct State {
     tracker: Tracker,
+    tab_ids_by_position: HashMap<usize, usize>,
     command: String,
     x: String,
     y: String,
@@ -26,6 +27,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             tracker: Tracker::default(),
+            tab_ids_by_position: HashMap::new(),
             command: DEFAULT_COMMAND.to_string(),
             x: DEFAULT_X.to_string(),
             y: DEFAULT_Y.to_string(),
@@ -36,10 +38,40 @@ impl Default for State {
     }
 }
 
+fn lookup_terminal(id: u32, tab_id: usize) -> Option<PaneLocation> {
+    let info = get_pane_info(PaneId::Terminal(id))?;
+    Some(PaneLocation {
+        tab_id,
+        is_floating: info.is_floating,
+        is_suppressed: info.is_suppressed,
+        exited: info.exited,
+    })
+}
+
 fn to_pane_id(raw: RawPaneId) -> PaneId {
     match raw {
         RawPaneId::Terminal(id) => PaneId::Terminal(id),
         RawPaneId::Plugin(id) => PaneId::Plugin(id),
+    }
+}
+
+fn saved_coords(geom: SavedGeometry) -> Option<FloatingPaneCoordinates> {
+    FloatingPaneCoordinates::new(
+        Some(geom.x.to_string()),
+        Some(geom.y.to_string()),
+        Some(geom.width.to_string()),
+        Some(geom.height.to_string()),
+        None,
+        None,
+    )
+}
+
+fn geometry(pane: &PaneInfo) -> SavedGeometry {
+    SavedGeometry {
+        x: pane.pane_x,
+        y: pane.pane_y,
+        width: pane.pane_columns,
+        height: pane.pane_rows,
     }
 }
 
@@ -51,14 +83,7 @@ fn restore_stashed_panes(stashed: Vec<StashedPane>) {
     }
     let mut pairs = Vec::new();
     for pane in stashed {
-        let coords = FloatingPaneCoordinates::new(
-            Some(pane.geom.x.to_string()),
-            Some(pane.geom.y.to_string()),
-            Some(pane.geom.width.to_string()),
-            Some(pane.geom.height.to_string()),
-            None,
-            None,
-        );
+        let coords = saved_coords(pane.geom);
         match coords {
             Some(coords) => pairs.push((to_pane_id(pane.id), coords)),
             None => show_pane_with_id(to_pane_id(pane.id), true, false),
@@ -125,11 +150,13 @@ impl ZellijPlugin for State {
             Event::PermissionRequestResult(status) => {
                 self.permissions_granted = status == PermissionStatus::Granted;
                 true
-            },
+            }
             Event::TabUpdate(tabs) => {
+                // Focus queries return stable IDs, but PaneUpdate uses positions.
+                self.tab_ids_by_position = tabs.iter().map(|t| (t.position, t.tab_id)).collect();
                 let states: Vec<(usize, bool)> = tabs
                     .iter()
-                    .map(|t| (t.position, t.are_floating_panes_visible))
+                    .map(|t| (t.tab_id, t.are_floating_panes_visible))
                     .collect();
                 for action in self.tracker.sync_tabs(&states) {
                     for id in action.suppress_lazygit {
@@ -138,12 +165,16 @@ impl ZellijPlugin for State {
                     restore_stashed_panes(action.restore_stashed);
                 }
                 false
-            },
+            }
             Event::PaneUpdate(manifest) => {
                 let mut live_terminals = HashMap::new();
                 let mut live_floating: HashMap<usize, Vec<StashedPane>> = HashMap::new();
                 let mut all_live_ids = HashSet::new();
-                for (tab_index, panes) in manifest.panes {
+                for (position, panes) in manifest.panes {
+                    let Some(&tab_id) = self.tab_ids_by_position.get(&position) else {
+                        // Wait for a matching tab update instead of pruning a partial snapshot.
+                        return false;
+                    };
                     for pane in panes {
                         let raw = if pane.is_plugin {
                             RawPaneId::Plugin(pane.id)
@@ -155,7 +186,7 @@ impl ZellijPlugin for State {
                             live_terminals.insert(
                                 pane.id,
                                 PaneLocation {
-                                    tab_index,
+                                    tab_id,
                                     is_floating: pane.is_floating,
                                     is_suppressed: pane.is_suppressed,
                                     exited: pane.exited,
@@ -167,34 +198,35 @@ impl ZellijPlugin for State {
                             && pane.is_selectable
                             && !pane.exited
                         {
-                            live_floating.entry(tab_index).or_default().push(StashedPane {
+                            if pane.is_focused {
+                                self.tracker.remember_focus(tab_id, raw);
+                            }
+                            live_floating.entry(tab_id).or_default().push(StashedPane {
                                 id: raw,
-                                geom: SavedGeometry {
-                                    x: pane.pane_x,
-                                    y: pane.pane_y,
-                                    width: pane.pane_columns,
-                                    height: pane.pane_rows,
-                                },
+                                geom: geometry(&pane),
                             });
                         }
                     }
                 }
-                let actions =
-                    self.tracker
-                        .sync_snapshot(live_terminals, live_floating, &all_live_ids);
+                let actions = self.tracker.sync_snapshot(
+                    live_terminals,
+                    live_floating,
+                    &all_live_ids,
+                    lookup_terminal,
+                );
                 for id in actions.exited_to_close {
                     close_terminal_pane(id);
                 }
                 restore_stashed_panes(actions.restore_stashed);
                 false
-            },
+            }
             Event::CommandPaneExited(pane_id, _exit_code, _context) => {
                 if let Some(restore) = self.tracker.on_command_pane_exited(pane_id) {
                     close_terminal_pane(pane_id);
                     restore_stashed_panes(restore);
                 }
                 false
-            },
+            }
             _ => false,
         }
     }
@@ -202,18 +234,50 @@ impl ZellijPlugin for State {
     fn pipe(&mut self, pipe_message: PipeMessage) -> bool {
         let is_toggle = pipe_message.name == "toggle"
             || pipe_message.payload.as_deref().map(str::trim) == Some("toggle");
-        if !is_toggle {
+        let regular = pipe_message.name == "toggle_regular";
+        if !is_toggle && !regular {
             return false;
         }
-
-        let Ok((focused_tab, PaneId::Terminal(focused_id))) = get_focused_pane_info() else {
+        let Ok((focused_tab, focused)) = get_focused_pane_info() else {
             return false;
         };
-
+        let raw = match focused {
+            PaneId::Terminal(id) => RawPaneId::Terminal(id),
+            PaneId::Plugin(id) => RawPaneId::Plugin(id),
+        };
+        if regular {
+            match self.tracker.regular_action(focused_tab, raw) {
+                RegularAction::NativeToggle => toggle_floating_panes(None),
+                // NewPane uses the current layer, which already contains lazygit.
+                RegularAction::NewFloat => new_pane(),
+                RegularAction::Focus(id) => focus_pane_with_id(to_pane_id(id), true, false),
+                RegularAction::Restore(panes, id) => {
+                    restore_stashed_panes(panes);
+                    focus_pane_with_id(to_pane_id(id), true, false);
+                }
+                RegularAction::Hide(ids, git) => {
+                    for id in ids {
+                        hide_pane_with_id(to_pane_id(id));
+                    }
+                    focus_pane_with_id(PaneId::Terminal(git), true, false);
+                }
+            }
+            return false;
+        }
+        // Refocus the visible instance even if the foreground shell changed cwd.
+        if let Some(git) = self.tracker.visible_lazygit(focused_tab) {
+            if raw != RawPaneId::Terminal(git) {
+                focus_pane_with_id(PaneId::Terminal(git), true, false);
+                return false;
+            }
+        }
+        let PaneId::Terminal(focused_id) = focused else {
+            return false;
+        };
         let focused_cwd = if self.tracker.is_tracked(focused_id) {
             None
         } else {
-            get_pane_cwd(PaneId::Terminal(focused_id)).ok()
+            get_pane_cwd(focused).ok()
         };
 
         let fallback_tab = focused_cwd
@@ -224,13 +288,7 @@ impl ZellijPlugin for State {
         let action = self
             .tracker
             .decide_toggle(focused_tab, focused_id, focused_cwd, |id| {
-                let info = get_pane_info(PaneId::Terminal(id))?;
-                Some(PaneLocation {
-                    tab_index: fallback_tab,
-                    is_floating: info.is_floating,
-                    is_suppressed: info.is_suppressed,
-                    exited: info.exited,
-                })
+                lookup_terminal(id, fallback_tab)
             });
 
         let Some(action) = action else {
@@ -245,7 +303,7 @@ impl ZellijPlugin for State {
                 hide_pane_with_id(PaneId::Terminal(pane_id));
                 self.tracker.mark_hidden(pane_id);
                 restore_stashed_panes(restore_stashed);
-            },
+            }
             ToggleAction::Show {
                 pane_id,
                 stash_on_target,
@@ -259,7 +317,11 @@ impl ZellijPlugin for State {
                 for id in stash_on_target {
                     hide_pane_with_id(to_pane_id(id));
                 }
-                let coords = self.floating_coords();
+                // Suppressed panes retain their last geometry, including manual resizes.
+                let coords = get_pane_info(PaneId::Terminal(pane_id))
+                    .filter(|p| p.is_suppressed && move_to_tab.is_none())
+                    .and_then(|p| saved_coords(geometry(&p)))
+                    .unwrap_or_else(|| self.floating_coords());
                 if let Some(target_tab) = move_to_tab {
                     if refloat_before_move {
                         hide_pane_with_id(PaneId::Terminal(pane_id));
@@ -267,11 +329,8 @@ impl ZellijPlugin for State {
                     } else if unsuppress_before_move {
                         show_pane_with_id(PaneId::Terminal(pane_id), true, false);
                     }
-                    let _ = break_panes_to_tab_with_index(
-                        &[PaneId::Terminal(pane_id)],
-                        target_tab,
-                        false,
-                    );
+                    let _ =
+                        break_panes_to_tab_with_id(&[PaneId::Terminal(pane_id)], target_tab, false);
                     show_pane_with_id(PaneId::Terminal(pane_id), true, true);
                     change_floating_panes_coordinates(vec![(PaneId::Terminal(pane_id), coords)]);
                     self.tracker.mark_shown(pane_id, target_tab);
@@ -281,7 +340,7 @@ impl ZellijPlugin for State {
                     self.tracker.mark_shown(pane_id, focused_tab);
                 }
                 restore_stashed_panes(restore_on_source);
-            },
+            }
             ToggleAction::Spawn {
                 cwd,
                 stash_on_target,
@@ -303,13 +362,13 @@ impl ZellijPlugin for State {
                     Some(PaneId::Terminal(new_id)) => {
                         self.tracker.register(cwd.clone(), new_id, focused_tab);
                         rename_terminal_pane(new_id, pane_title_for_cwd(&cwd));
-                    },
+                    }
                     _ => {
                         let restore = self.tracker.take_stashed(focused_tab);
                         restore_stashed_panes(restore);
-                    },
+                    }
                 }
-            },
+            }
         }
 
         false
